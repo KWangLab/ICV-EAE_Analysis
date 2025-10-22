@@ -1,0 +1,815 @@
+---
+title: "SC_annotation"
+author: "Haoyun Li"
+date: "2025-09-18"
+output: html_document
+---
+
+```{r}
+ install_if_missing <- function(packages, repo = "CRAN") {
+  for (pkg in packages) {
+    if (!requireNamespace(pkg, quietly = TRUE)) {
+      cat("Installing", pkg, "from", repo, "...\n")
+      if (repo == "CRAN") {
+        install.packages(pkg, dependencies = TRUE)
+      } else if (repo == "Bioconductor") {
+        BiocManager::install(pkg, update = FALSE)
+      }
+    } else {
+      cat(pkg, "is already installed.\n")
+    }
+  }
+}
+
+# First, install BiocManager if not already installed
+if (!requireNamespace("BiocManager", quietly = TRUE)) {
+  install.packages("BiocManager")
+}
+
+# CRAN packages
+cran_packages <- c(
+  "Seurat",
+  "dplyr", 
+  "knitr",
+  "ggplot2",
+  "patchwork",
+  "readr",
+  "ggrepel", 
+  "tibble",
+  "tidyr",
+  "scales"  # Adding scales for percentage formatting
+)
+
+cat("Installing CRAN packages...\n")
+install_if_missing(cran_packages, "CRAN")
+
+# Bioconductor packages  
+bioc_packages <- c(
+  "SingleCellExperiment",
+  "clusterProfiler", 
+  "org.Mm.eg.db"
+)
+
+cat("\nInstalling Bioconductor packages...\n")
+install_if_missing(bioc_packages, "Bioconductor")
+
+# Test loading all packages
+cat("\nTesting package loading...\n")
+all_packages <- c(cran_packages, bioc_packages)
+```
+
+```{r setup, include=FALSE}
+library(Seurat) 
+library(dplyr)
+library(knitr)
+library(ggplot2)
+library(SingleCellExperiment)
+library(patchwork)
+library(readr)
+library(ggrepel)
+library(clusterProfiler)
+library(org.Mm.eg.db)
+library(tibble)
+library(tidyr)
+```
+
+```{r load_data}
+# Load SCE object
+sce <- readRDS("aggregated_sce.rds")
+```
+
+```{r process_metadata}
+# Check SCE object structure
+message(sprintf(">> SCE object dimensions: %d genes x %d cells", nrow(sce), ncol(sce)))
+message(sprintf(">> Available assays: %s", paste(assayNames(sce), collapse = ", ")))
+message(sprintf(">> Available colData columns: %s", paste(colnames(colData(sce)), collapse = ", ")))
+
+message(">> Filtering for ICV group and neuron cells...")
+
+# Create sample group labels based on sample suffixes (from cell names)
+sample_suffix <- substr(colnames(sce), nchar(colnames(sce)), nchar(colnames(sce)))
+message(sprintf(">> Sample suffixes: %s", paste(unique(sample_suffix), collapse = ", ")))
+
+# Create sample groups
+sample_group <- ifelse(
+  sample_suffix %in% c("1","2","3"), "Control",
+  ifelse(sample_suffix %in% c("4","5","6"), "ICV-EAE", NA)
+)
+message(sprintf(">> Sample groups: %s", paste(unique(sample_group), collapse = ", ")))
+message(sprintf(">> NA values in sample_group: %d", sum(is.na(sample_group))))
+
+# Get cell types from the SCE object
+cell_types <- colData(sce)$cell_type_tabula
+message(sprintf(">> Cell types: %s", paste(unique(cell_types), collapse = ", ")))
+message(sprintf(">> NA values in cell_types: %d", sum(is.na(cell_types))))
+
+# Combine neuron and neuronal stem cell as "neuron"
+cell_types_combined_neuronal <- ifelse(
+  cell_types %in% c("neuron", "neuronal stem cell", "interneuron", "medium spiny neuron"), "neuron", 
+  as.character(cell_types)
+)
+message(sprintf(">> Cell types after combining neuron types: %s", paste(unique(cell_types_combined_neuronal), collapse = ", ")))
+
+# Combine T cell types 
+cell_types_combined <- ifelse(
+  cell_types_combined_neuronal %in% c("CD8-positive, alpha-beta T cell", "T cell"), "T cell", 
+  as.character(cell_types_combined_neuronal)
+)
+message(sprintf(">> Cell types after combining T Cell types: %s", paste(unique(cell_types_combined), collapse = ", ")))
+
+# Filter valid cells (remove NAs)
+valid_cells <- !is.na(sample_group) & !is.na(cell_types_combined)
+message(sprintf(">> Valid cells: %d out of %d total", sum(valid_cells), length(valid_cells)))
+
+if(sum(valid_cells) == 0) {
+  stop("No valid cells found after filtering. Please check your data.")
+}
+
+sce_filtered <- sce[, valid_cells]
+
+# Update the filtered data
+sample_group_filtered <- sample_group[valid_cells]
+cell_types_filtered <- cell_types_combined[valid_cells]
+
+# Ensure character
+if (is.factor(cell_types_filtered)) {
+  cell_types_filtered <- as.character(cell_types_filtered)
+}
+
+cell_types_filtered <- trimws(cell_types_filtered)
+idx <- !is.na(cell_types_filtered) & nzchar(cell_types_filtered)
+substr(cell_types_filtered[idx], 1, 1) <- toupper(substr(cell_types_filtered[idx], 1, 1))
+
+message(sprintf(">> Cell types: %s", paste(unique(cell_types_filtered), collapse = ", ")))
+
+```
+
+```{r}
+# Add the filtered metadata back to the SCE object
+colData(sce_filtered)$sample_group <- sample_group_filtered
+colData(sce_filtered)$cell_types_combined <- cell_types_filtered
+output_file <- "sce_filtered_with_metadata.rds"
+#saveRDS(sce_filtered, file = output_file)
+```
+
+```{r create_seurat_object}
+# Convert SCE to Seurat object for DE analysis
+# Extract count matrix
+counts_matrix <- assay(sce_filtered, "counts")
+
+# Create Seurat object
+obj <- CreateSeuratObject(
+  counts = counts_matrix,
+  project = "sc_analysis"
+)
+
+# Add metadata
+obj@meta.data$condition <- sample_group_filtered
+obj@meta.data$cell_type_grouped <- cell_types_filtered
+
+# Normalize and scale data
+obj <- NormalizeData(obj)
+obj <- FindVariableFeatures(obj)
+obj <- ScaleData(obj)
+
+# Save the complete Seurat object
+#saveRDS(obj, file = "seurat_object.rds")
+message(">> Seurat object created successfully")
+```
+
+```{r}
+#obj <- readRDS("seurat_object.rds")
+```
+
+```{r load_coordinates_and_plot}
+# Load dimensionality reduction coordinates and clustering data
+message(">> Loading t-SNE, UMAP, and cluster data from CSV files...")
+
+# Define base path for analysis files
+analysis_base_path <- file.path("Aggregated", "outs", "count", "analysis")
+
+tsne <- read_csv(file.path(analysis_base_path, "tsne", "gene_expression_2_components", "projection.csv"))
+umap <- read_csv(file.path(analysis_base_path, "umap", "gene_expression_2_components", "projection.csv"))
+clusters <- read_csv(file.path(analysis_base_path, "clustering", "gene_expression_graphclust", "clusters.csv"))
+
+# Merge coordinates with cluster information
+tsne_merged <- merge(tsne, clusters, by = "Barcode")
+umap_merged <- merge(umap, clusters, by = "Barcode")
+
+# Filter coordinate data to match filtered SCE object
+valid_barcodes <- colnames(sce_filtered)
+
+# Create data frame with sample groups and cell types
+cell_info <- data.frame(
+  Barcode = valid_barcodes,
+  sample_group = sample_group_filtered,
+  cell_type_tabula = cell_types_filtered
+)
+
+# Merge coordinate data with cell information
+tsne_filtered <- tsne_merged %>%
+  filter(Barcode %in% valid_barcodes) %>%
+  left_join(cell_info, by = "Barcode")
+
+umap_filtered <- umap_merged %>%
+  filter(Barcode %in% valid_barcodes) %>%
+  left_join(cell_info, by = "Barcode")
+
+message(sprintf(">> Filtered coordinate data: t-SNE (%d cells), UMAP (%d cells)", 
+                nrow(tsne_filtered), nrow(umap_filtered)))
+
+# Create color palette for cell types
+unique_cell_types <- unique(cell_types_filtered)
+n_cell_types <- length(unique_cell_types)
+cell_colors <- rainbow(n_cell_types, s = 0.8, v = 0.8)
+names(cell_colors) <- unique_cell_types
+
+# Calculate centroid positions for cell type labels
+tsne_label_positions <- tsne_filtered %>%
+  group_by(cell_type_tabula) %>%
+  summarize(
+    mean_tSNE_1 = mean(`TSNE-1`, na.rm = TRUE),
+    mean_tSNE_2 = mean(`TSNE-2`, na.rm = TRUE),
+    .groups = 'drop'
+  )
+
+umap_label_positions <- umap_filtered %>%
+  group_by(cell_type_tabula) %>%
+  summarize(
+    meanUMAP_1 = mean(`UMAP-1`, na.rm = TRUE),
+    meanUMAP_2 = mean(`UMAP-2`, na.rm = TRUE),
+    .groups = 'drop'
+  )
+
+# Create UMAP and t-SNE plots with cell type annotations
+# t-SNE plot colored by cell type
+p1 <- ggplot(tsne_filtered, aes(x = `TSNE-1`, y = `TSNE-2`, color = cell_type_tabula)) +
+  geom_point(size = 0.5, alpha = 0.7) +
+  scale_color_manual(values = cell_colors) +
+  theme_minimal() +
+  theme(
+    legend.position = "right",
+    legend.key.size = unit(1.5, "cm"),
+    legend.text = element_text(size = 25),
+    legend.title = element_text(size = 25, face = "bold"),
+    plot.title = element_text(size = 25, hjust = 0.5),
+    panel.grid.major = element_blank(),  # Remove major grid lines
+    panel.grid.minor = element_blank()   # Remove minor grid lines
+  ) +
+  guides(color = guide_legend(override.aes = list(size = 2, alpha = 1))) +
+  labs(
+    title = "t-SNE: Cell Types",
+    x = "t-SNE 1",
+    y = "t-SNE 2",
+    color = "Cell Type"
+  )
+
+# UMAP plot colored by cell type
+p2 <- ggplot(umap_filtered, aes(x = `UMAP-1`, y = `UMAP-2`, color = cell_type_tabula)) +
+  geom_point(size = 0.5, alpha = 0.7) +
+  scale_color_manual(values = cell_colors) +
+  geom_text_repel(
+    data = umap_label_positions,
+    aes(x = meanUMAP_1, y = meanUMAP_2, label = cell_type_tabula),
+    size = 3,
+    color = "black",
+    box.padding = 0.5,
+    point.padding = 0.3,
+    max.overlaps = Inf,
+    show.legend = FALSE
+  ) +
+  theme_light() +
+  theme(
+    legend.position = "right",
+    legend.key.size = unit(0.4, "cm"),
+    legend.text = element_text(size = 8),
+    plot.title = element_text(size = 12, hjust = 0.5)
+  ) +
+  guides(color = guide_legend(override.aes = list(size = 2, alpha = 1))) +
+  labs(
+    title = "UMAP: Cell Types",
+    x = "UMAP 1",
+    y = "UMAP 2",
+    color = "Cell Type"
+  )
+
+p1
+p2
+```
+
+```{r save_plots}
+# Create output directory
+dir.create("plots", showWarnings = FALSE)
+ggsave(file.path("plots", "celltype_tsne_plots.tiff"), p1, width = 20, height = 15, dpi = 600)
+ggsave(file.path("plots", "celltype_tsne_plots.pdf"), p1, width = 20, height = 15)
+ggsave(file.path("plots", "celltype_UMAP_plots.pdf"), p2, width = 20, height = 15)
+```
+
+# frequency analysis for single-cell data
+
+```{r create_sample_level_data}
+# Extract sample information from cell barcodes
+# Assuming samples are encoded in the last character of cell barcodes
+sample_ids <- substr(colnames(sce_filtered), nchar(colnames(sce_filtered)), nchar(colnames(sce_filtered)))
+
+# Create proper sample metadata
+sample_metadata <- data.frame(
+  cell_id = colnames(sce_filtered),
+  sample_id = paste0("Sample_", sample_ids),
+  condition = sample_group_filtered,
+  cell_type = cell_types_filtered,
+  stringsAsFactors = FALSE
+)
+
+# Remove any NA values
+sample_metadata <- sample_metadata[!is.na(sample_metadata$condition) & !is.na(sample_metadata$cell_type), ]
+
+# Check sample distribution
+table(sample_metadata$sample_id, sample_metadata$condition)
+```
+
+```{r calculate_proper_frequencies}
+# Calculate cell type frequencies per sample (not per condition)
+frequency_data <- sample_metadata %>%
+  group_by(sample_id, condition) %>%
+  mutate(total_cells_per_sample = n()) %>%
+  group_by(sample_id, condition, cell_type) %>%
+  summarise(
+    cell_count = n(),
+    total_cells = dplyr::first(total_cells_per_sample),
+    frequency = cell_count / total_cells,
+    .groups = 'drop'
+  )
+
+# Ensure all cell types are represented in all samples (with 0 frequency if absent)
+all_combinations <- expand.grid(
+  sample_id = unique(frequency_data$sample_id),
+  cell_type = unique(frequency_data$cell_type),
+  stringsAsFactors = FALSE
+)
+
+# Add condition information back
+sample_condition_map <- sample_metadata %>%
+  dplyr::select(sample_id, condition) %>%
+  distinct()
+
+all_combinations <- all_combinations %>%
+  left_join(sample_condition_map, by = "sample_id")
+
+# Merge with calculated frequencies
+complete_frequency_data <- all_combinations %>%
+  left_join(frequency_data, by = c("sample_id", "condition", "cell_type")) %>%
+  mutate(
+    cell_count = replace_na(cell_count, 0),
+    frequency = replace_na(frequency, 0)
+  ) %>%
+  # Get total_cells for samples where it's missing
+  group_by(sample_id) %>%
+  mutate(total_cells = ifelse(is.na(total_cells), 
+                             sum(cell_count, na.rm = TRUE), 
+                             total_cells)) %>%
+  ungroup()
+
+# Check the data structure
+head(complete_frequency_data)
+summary(complete_frequency_data$frequency)
+```
+
+```{r improved_visualization}
+
+complete_frequency_data2 <- complete_frequency_data %>%
+  mutate(cell_type = recode(cell_type,
+                            "CD4-positive, alpha-beta T cell" = "CD4T"))
+# Create better visualization with proper sample-level data
+selected_cell_types <- c(
+  "CD4T", 
+  "Neuron", 
+  "Astrocyte", 
+  "Microglial cell", 
+  "B cell"
+)
+
+
+plot_data <- complete_frequency_data2 %>% filter(cell_type %in% selected_cell_types) %>% group_by(cell_type) %>% filter(n_distinct(condition) == 2) %>% ungroup()
+
+out_dir <- "celltype_plots"
+if (!dir.exists(out_dir)) dir.create(out_dir)
+
+cts <- unique(plot_data$cell_type)
+
+for (ct in cts) {
+  df_ct <- plot_data[plot_data$cell_type == ct, , drop = FALSE]
+
+  p_ct <- ggplot(df_ct, aes(x = condition, y = frequency, fill = condition)) +
+    geom_boxplot(alpha = 0.7) +
+    geom_point(position = position_jitter(width = 0.2), size = 2, alpha = 0.8) +
+    scale_fill_manual(values = c("Control" = "#E69F00", "ICV-EAE" = "#56B4E9")) +
+    scale_color_manual(values = c("Control" = "#E69F00", "ICV-EAE" = "#56B4E9")) +
+    theme_bw() +
+    labs(
+      title = paste0(ct),
+      x = NULL,
+      y = "Frequency",
+      fill = "Condition"
+    ) +
+    theme(
+      panel.border = element_blank(),
+      panel.grid = element_blank(),
+      axis.line = element_line(),
+      axis.title.x = element_blank(),
+      axis.text.x  = element_blank(),
+      legend.title = element_blank()
+    ) +
+    scale_y_continuous(labels = scales::percent_format())
+
+  print(p_ct) 
+
+  safe_name <- gsub("[^A-Za-z0-9]+", "_", ct)
+  ggsave(
+    filename = file.path(out_dir, paste0("celltype_frequency_", safe_name, ".png")),
+    plot = p_ct, width = 2.5, height = 4, dpi = 600
+  )
+}
+
+```
+
+```{r corrected_statistical_testing}
+# Perform proper statistical testing on sample-level data
+wilcox_results_corrected <- data.frame()
+
+for (ct in selected_cell_types) {
+  ct_data <- plot_data %>% filter(cell_type == ct)
+  
+  # Check if we have both conditions and sufficient samples
+  condition_counts <- table(ct_data$condition)
+  
+  if (length(condition_counts) == 2 && all(condition_counts >= 3)) {
+    # Perform Wilcoxon test
+    wtest <- wilcox.test(frequency ~ condition, data = ct_data)
+    
+    # Calculate summary statistics
+    summary_stats <- ct_data %>%
+      group_by(condition) %>%
+      summarise(
+        n = n(),
+        mean_freq = mean(frequency),
+        median_freq = median(frequency),
+        sd_freq = sd(frequency),
+        .groups = 'drop'
+      )
+    
+    result_row <- data.frame(
+      cell_type = ct,
+      p_value = wtest$p.value,
+      w_statistic = as.numeric(wtest$statistic),
+      control_n = summary_stats$n[summary_stats$condition == "Control"],
+      icv_n = summary_stats$n[summary_stats$condition == "ICV-EAE"],
+      control_mean = summary_stats$mean_freq[summary_stats$condition == "Control"],
+      icv_mean = summary_stats$mean_freq[summary_stats$condition == "ICV-EAE"],
+      control_median = summary_stats$median_freq[summary_stats$condition == "Control"],
+      icv_median = summary_stats$median_freq[summary_stats$condition == "ICV-EAE"]
+    )
+    
+    wilcox_results_corrected <- rbind(wilcox_results_corrected, result_row)
+  }
+}
+
+# Apply multiple testing correction
+wilcox_results_corrected$adj_p_value <- p.adjust(wilcox_results_corrected$p_value, method = "BH")
+
+# Display results
+print("Corrected Statistical Results:")
+print(wilcox_results_corrected)
+
+# Save corrected results
+write.csv(wilcox_results_corrected, file.path("results", "corrected_wilcox_results.csv"), row.names = FALSE)
+```
+
+```{r diagnostic_plots}
+# Create diagnostic plots to understand your data better
+sample_summary <- sample_metadata %>%
+  group_by(sample_id, condition) %>%
+  summarise(total_cells = n(), .groups = 'drop')
+
+# Plot total cells per sample
+cell_count_plot <- ggplot(sample_summary, aes(x = sample_id, y = total_cells, fill = condition)) +
+  geom_bar(stat = "identity") +
+  theme_bw() +
+  labs(title = "Total Cells per Sample", x = "Sample ID", y = "Number of Cells") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+print(cell_count_plot)
+
+# Plot cell type distribution per sample
+cell_type_dist <- sample_metadata %>%
+  group_by(sample_id, condition, cell_type) %>%
+  summarise(count = n(), .groups = 'drop') %>%
+  group_by(sample_id, condition) %>%
+  mutate(frequency = count / sum(count))
+
+dist_plot <- ggplot(cell_type_dist, aes(x = sample_id, y = frequency, fill = cell_type)) +
+  geom_bar(stat = "identity") +
+  facet_wrap(~ condition) +
+  theme_bw() +
+  labs(title = "Cell Type Distribution per Sample", x = "Sample ID", y = "Frequency") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  scale_y_continuous(labels = scales::percent_format())
+
+print(dist_plot)
+```
+
+```{r prepare_de_directories}
+# Prepare output directories 
+dir.create("DE_results", showWarnings = FALSE)
+dir.create("Volcano_Plots", showWarnings = FALSE)
+```
+
+```{r differential_expression}
+# Define cell types for DE analysis
+cell_types_de <- unique(obj@meta.data$cell_type_grouped)
+
+de_results_list <- list()
+
+for (ct in cell_types_de) {
+  message(">>> Performing DE for cell type: ", ct)
+  
+  # Subset to one cell type
+  sub_obj <- subset(obj, subset = cell_type_grouped == ct)
+  
+  # Check if subset is valid
+  if (ncol(sub_obj) < 10) {
+    message("Skipping ", ct, " - too few cells")
+    next
+  }
+  
+  # Set identities to condition
+  Idents(sub_obj) <- "condition"
+  
+  # Check if both conditions are present
+  conditions_present <- table(Idents(sub_obj))
+  if (length(conditions_present) < 2 || any(conditions_present < 3)) {
+    message("Skipping ", ct, " - insufficient cells in conditions")
+    next
+  }
+  
+  # Run DE with error handling
+  de_markers <- NULL
+  tryCatch({
+    de_markers <- FindMarkers(
+      object         = sub_obj,
+      ident.1        = "ICV-EAE",
+      ident.2        = "Control",
+      logfc.threshold= 0,
+      min.pct        = 0.1,
+      test.use       = "wilcox",
+      slot           = "data"
+    )
+  }, error = function(e) {
+    message("Error in DE analysis for ", ct, ": ", e$message)
+    return(NULL)
+  })
+  
+  # Skip if DE failed
+  if (is.null(de_markers) || nrow(de_markers) == 0) {
+    message("No DE results for ", ct)
+    next
+  }
+  
+  # Annotate direction
+  de_markers$Direction <- ifelse(de_markers$avg_log2FC > 0, "Up", "Down")
+  
+  # Save to list
+  de_results_list[[ct]] <- de_markers
+  
+  # Write raw DE table to CSV
+  out_csv <- file.path("DE_results",
+                       paste0("DE_results_", gsub("[^[:alnum:]]", "_", ct), ".csv"))
+  write.csv(de_markers, file = out_csv, row.names = TRUE)
+  
+  # Prepare for volcano plot 
+  de_table <- de_markers %>%
+    tibble::rownames_to_column(var = "gene") %>%
+    mutate(
+      neg_log10_pval = -log10(pmax(p_val_adj, 1e-300)),
+      Significance   = case_when(
+        p_val_adj < 0.05 & abs(avg_log2FC) > 0.25 ~ "Sig",
+        TRUE                                     ~ "Not Sig"
+      )
+    )
+  
+  # Plot the volcano plot
+  p <- ggplot(de_table, aes(x = avg_log2FC, y = neg_log10_pval, color = Significance)) +
+    geom_point(alpha = 0.5) +
+    geom_vline(xintercept = c(-0.25, 0.25), linetype = "dashed", color = "red") +
+    geom_hline(yintercept = -log10(0.05),    linetype = "dashed", color = "red") +
+    scale_color_manual(values = c("Not Sig" = "grey50", "Sig" = "red")) +
+    labs(
+      title = paste("Volcano Plot:", ct),
+      x     = "Log₂ Fold Change",
+      y     = "-Log₁₀ Adjusted p-value"
+    ) +
+    theme_bw()
+  
+  # Save volcano to PDF
+  out_pdf <- file.path("Volcano_Plots",
+                       paste0("Volcano_", gsub("[^[:alnum:]]", "_", ct), ".pdf"))
+  ggsave(filename = out_pdf, plot = p, width = 10, height = 8)
+  
+  message("Completed DE analysis for ", ct, " - found ", nrow(de_markers), " genes")
+}
+```
+
+```{r enrichment_helper_function}
+save_enrich_gene_table <- function(enrich_obj, de_table, out_csv) {
+  if (is.null(enrich_obj) || nrow(enrich_obj) == 0) return(invisible(NULL))
+  
+  # Prepare DE table
+  de_table_prepared <- de_table %>%
+    tibble::rownames_to_column("gene") %>%
+    dplyr::select(gene, avg_log2FC, p_val_adj, Direction)
+  
+  tidy_tbl <- enrich_obj@result %>%
+    dplyr::select(ID, Description, geneID, p.adjust, qvalue) %>%
+    tidyr::separate_rows(geneID, sep = "/") %>%
+    dplyr::rename(gene = geneID) %>%
+    dplyr::left_join(de_table_prepared, by = "gene") %>%
+    dplyr::arrange(ID, desc(abs(avg_log2FC)))
+  
+  readr::write_csv(tidy_tbl, out_csv)
+}
+```
+
+```{r go_directories}
+# Prepare output directories 
+dir.create("GO_results", showWarnings = FALSE)
+dir.create("GO_barplots", showWarnings = FALSE)
+```
+
+```{r go_enrichment}
+for (ct in names(de_results_list)) {
+  de_table <- de_results_list[[ct]]
+  
+  # Check if DE table has required columns
+  if (is.null(de_table) || nrow(de_table) == 0) {
+    message("Skipping ", ct, " - empty DE results")
+    next
+  }
+  
+  if (!"p_val_adj" %in% colnames(de_table)) {
+    message("Skipping ", ct, " - missing p_val_adj column")
+    next
+  }
+  
+  de_table_up <- subset(de_table, p_val_adj < 0.05 & avg_log2FC >  0.25)
+  de_table_down <- subset(de_table, p_val_adj < 0.05 & avg_log2FC < -0.25)
+  
+  genes_up <- rownames(de_table_up)
+  genes_down <- rownames(de_table_down)
+  
+  # Helper function to run GO & save
+  run_and_save_go <- function(genes, dir_label) {
+    if (length(genes) == 0) {
+      message("No genes for ", dir_label, " in ", ct)
+      return(NULL)
+    }
+    
+    ego <- enrichGO(
+      gene          = genes,
+      OrgDb         = org.Mm.eg.db,
+      keyType       = "SYMBOL",
+      ont           = "ALL",
+      pAdjustMethod = "BH",
+      pvalueCutoff  = 0.05,
+      qvalueCutoff  = 0.05,
+      readable      = TRUE
+    )
+    
+    if (is.null(ego) || nrow(as.data.frame(ego)) == 0) {
+      message("No significant GO terms for ", dir_label, " genes in ", ct)
+      return(NULL)
+    }
+    
+    # Write GO results to CSV
+    ct_clean <- gsub("[^[:alnum:]]", "_", ct)
+    term_csv  <- file.path("GO_results", paste0(ct_clean, "_", dir_label, "_GO_BP.csv"))
+    gene_csv  <- file.path("GO_results", paste0(ct_clean, "_", dir_label, "_GO_BP_genes.csv"))
+    write.csv(as.data.frame(ego), term_csv, row.names = FALSE)
+    save_enrich_gene_table(ego, de_table, gene_csv)
+    
+    # Barplot & save PDF
+    p <- barplot(ego, showCategory = 20, title = paste(ct, "GO-BP (", dir_label, ")", sep=" ")) + 
+      theme(axis.text.y = element_text(size = 14), panel.border =  element_blank(), panel.grid = element_blank(), axis.line = element_line(color = "black"))  # Increase pathway name size
+    out_tiff <- file.path("GO_barplots", paste0("GO_Barplot_", ct_clean, "_", dir_label, ".tiff"))
+    ggsave(out_tiff, plot = p, width = 8, height = 15, dpi = 600, compression = "lzw")
+    
+    return(ego)
+  }
+  
+  # Run for Up & Down
+  if (length(genes_up) > 0) {
+    run_and_save_go(genes_up, "Up")
+  } else {
+    message("No Up genes for ", ct)
+  }
+  
+  if (length(genes_down) > 0) {
+    run_and_save_go(genes_down, "Down")
+  } else {
+    message("No Down genes for ", ct)
+  }
+}
+```
+
+```{r pathway_directories}
+dir.create("Pathway_results", showWarnings = FALSE)
+dir.create("Pathway_barplots", showWarnings = FALSE)
+```
+
+```{r kegg_enrichment}
+for (ct in names(de_results_list)) {
+  de_tab <- de_results_list[[ct]]
+  
+  # Check if DE table has required columns
+  if (is.null(de_tab) || nrow(de_tab) == 0) {
+    message("Skipping ", ct, " - empty DE results")
+    next
+  }
+  
+  if (!"p_val_adj" %in% colnames(de_tab) || !"avg_log2FC" %in% colnames(de_tab)) {
+    message("Skipping ", ct, " - missing required columns")
+    next
+  }
+  
+  # Split up/down with error handling
+  tryCatch({
+    up_genes   <- rownames(subset(de_tab, p_val_adj < 0.05 & avg_log2FC >  0.25))
+    down_genes <- rownames(subset(de_tab, p_val_adj < 0.05 & avg_log2FC < -0.25))
+  }, error = function(e) {
+    message("Error subsetting genes for ", ct, ": ", e$message)
+    next
+  })
+  
+  for (dir in c("Up","Down")) {
+    genes <- if (dir=="Up") up_genes else down_genes
+    
+    # Skip if no genes
+    if (length(genes) == 0) {
+      message("No ", dir, " genes for ", ct)
+      next
+    }
+    
+    # Map SYMBOL to ENTREZ
+    entrez <- mapIds(
+      org.Mm.eg.db,
+      keys     = genes,
+      column   = "ENTREZID",
+      keytype  = "SYMBOL",
+      multiVals = "first"
+    )
+    
+    # Remove NAs
+    entrez <- entrez[!is.na(entrez)]
+    
+    if (length(entrez) == 0) {
+      message("No valid ENTREZ IDs for ", dir, " genes in ", ct)
+      next
+    }
+    
+    # Run KEGG enrichment
+    ekegg <- enrichKEGG(
+      gene         = entrez,
+      organism     = "mmu",
+      pAdjustMethod = "BH",
+      pvalueCutoff = 0.05,
+      qvalueCutoff = 0.05
+    )
+    
+    if (is.null(ekegg) || nrow(as.data.frame(ekegg))==0) {
+      message("No significant KEGG pathways for ", dir, " genes in ", ct)
+      next
+    }
+    
+    ekegg <- setReadable(ekegg, OrgDb = org.Mm.eg.db, keyType = "ENTREZID")
+    
+    # Write table to CSV
+    ct_clean <- gsub("[^[:alnum:]]", "_", ct)
+    term_tbl <- file.path("Pathway_results",
+                          paste0(ct_clean, "_", dir, "_KEGG.csv"))
+    gene_tbl <- file.path("Pathway_results",
+                          paste0(ct_clean, "_", dir, "_KEGG_genes.csv"))
+    write.csv(as.data.frame(ekegg), term_tbl, row.names = FALSE)
+    save_enrich_gene_table(ekegg, de_tab, gene_tbl)
+    
+    # Dotplot and save PDF
+    dp <- barplot(ekegg, showCategory = 20) +
+      ggtitle(paste(ct, dir, "— KEGG Pathway")) +
+      theme_bw() +
+      theme(axis.text.y = element_text(size = 15), panel.border = element_blank(),
+      panel.grid = element_blank(), axis.line = element_line(color = "black"))  
+
+    out_tiff <- file.path("Pathway_barplots",
+                     paste0("KEGG_barplot_", ct_clean, "_", dir, ".tiff"))
+    ggsave(out_tiff, dp, width = 8, height = 15, dpi = 600, compression = "lzw")
+  }
+}
+```
